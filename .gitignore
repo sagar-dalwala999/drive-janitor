@@ -8,3 +8,5 @@ dist/
 # Windows temp
 Thumbs.db
 Desktop.ini
+config.bat
+node_modules

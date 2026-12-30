@@ -1,0 +1,60 @@
+# Repo guard: scans every push for the malware injected by unauthorised force-pushes. If the push is infected and
+# the previous version of the branch was clean, it puts the previous version back and opens an issue.
+# It undoes a bad push after the fact. It can't block one, and it only covers branches that contain this file.
+name: Repo guard
+
+on:
+  push:
+    branches: ["**"]
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: repo-guard-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    # Skipped only for the plain push that installs the guard. Force-pushes are always scanned.
+    if: >-
+      ${{ !github.event.deleted && (github.event.forced || !startsWith(github.event.head_commit.message, 'ci: add repo guard')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BRANCH: ${{ github.ref_name }}
+      BEFORE: ${{ github.event.before }}
+      AFTER: ${{ github.sha }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Fetch the pushed commit without checking it out
+        shell: bash
+        run: |
+          git init -q .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git config "http.$GITHUB_SERVER_URL/.extraheader" "AUTHORIZATION: basic $auth"
+          git fetch -q --no-tags --depth=1 origin "$AFTER"
+
+      - name: Scan, and restore if infected
+        id: guard
+        shell: bash
+        run: |
+          git show "$AFTER:.github/guard/check.py" > "$RUNNER_TEMP/check.py"
+          python3 -I "$RUNNER_TEMP/check.py" --restore "$BRANCH" "$BEFORE" "$AFTER" | tee "$RUNNER_TEMP/report.txt"
+
+      - name: Open an issue
+        if: ${{ failure() && steps.guard.outcome == 'failure' }}
+        shell: bash
+        env:
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          {
+            echo "The repo guard stopped on a push by \`$ACTOR\` to \`$BRANCH\`. Run: $RUN_URL"
+            echo; echo '```'; cat "$RUNNER_TEMP/report.txt"; echo '```'; echo
+            echo "If it says RESTORED, the branch is clean again. Still find and revoke the credential that pushed it."
+          } > "$RUNNER_TEMP/body.md"
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "Repo guard: infected push to $BRANCH" --body-file "$RUNNER_TEMP/body.md"
